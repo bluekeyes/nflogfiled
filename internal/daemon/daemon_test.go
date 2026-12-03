@@ -35,12 +35,14 @@ type Scenario struct {
 	// determine how long the test executes in real time.
 	Duration time.Duration
 
-	// Groups is the set of groups that receive messages in this test.
-	Groups []groups.Group
+	// Mappings is the set of groups that receive messages in this test and the
+	// files to which they write.
+	Mappings []groups.Mapping
 
 	// ReloadAt gives a list of offsets from the start of the test at which to
-	// trigger reloads. OpenCalls determines how Open() behaves during each
-	// reload and must be the same length as ReloadAt.
+	// trigger reloads. OpenCalls specifies how Open() behaves on each call.
+	// Because a reload calls Open() once for each pipline, OpenCalls must have
+	// length `len(ReloadAt) * len(Mappings)`.
 	ReloadAt  []time.Duration
 	OpenCalls []OpenBehavior
 
@@ -70,7 +72,15 @@ func (s Scenario) TotalMessages() int {
 		n += len(c.Messages)
 	}
 	return n
+}
 
+// Groups returns all groups that receive messages in the scenario.
+func (s Scenario) Groups() []groups.Group {
+	var gs []groups.Group
+	for _, m := range s.Mappings {
+		gs = append(gs, m.Groups...)
+	}
+	return gs
 }
 
 // OpenBehavior describes how a particular call to Open() behaves.
@@ -176,7 +186,9 @@ func TestDaemonDrainsMessagesOnStop(t *testing.T) {
 
 	runDaemonTest(t, Scenario{
 		Duration: 10 * time.Second,
-		Groups:   []groups.Group{1},
+		Mappings: []groups.Mapping{
+			{Groups: []groups.Group{1}, File: "messages.log"},
+		},
 		WriteDelays: []WriteDelay{
 			// Block writes for the entire test duration
 			{
@@ -377,12 +389,7 @@ func runDaemonTest(t *testing.T, scenario Scenario) {
 		}
 
 		config := daemon.Config{
-			Mappings: []groups.Mapping{
-				{
-					Groups: scenario.Groups,
-					File:   "messages.log",
-				},
-			},
+			Mappings: scenario.Mappings,
 			Pipeline: daemon.PipelineOptions{
 				Format: message.NewTextFormatter(
 					message.WithFields(daemon.DefaultFieldSet),
@@ -393,9 +400,10 @@ func runDaemonTest(t *testing.T, scenario Scenario) {
 				OpenFunc: func(path string, mode os.FileMode) (io.WriteCloser, error) {
 					openCount++
 
-					// Open behavior for reloads only applies after the first Open() call
-					if openCount > 1 {
-						behavior := scenario.OpenCalls[openCount-2]
+					// Open behavior for reloads only applies after the initial
+					// Open() call for each mapping
+					if i := openCount - len(scenario.Mappings) - 1; i >= 0 {
+						behavior := scenario.OpenCalls[i]
 						if d := behavior.Delay; d > 0 {
 							time.Sleep(d)
 						}
@@ -430,7 +438,7 @@ func runDaemonTest(t *testing.T, scenario Scenario) {
 			defer close(sentAllMessages)
 
 			// Wait for connections on all possible groups
-			for _, g := range scenario.Groups {
+			for _, g := range scenario.Groups() {
 				mockLog.WaitForConnect(g)
 			}
 
@@ -475,20 +483,20 @@ func runDaemonTest(t *testing.T, scenario Scenario) {
 		// running at this point and the test should fail if something is
 	})
 
-	var gotMessages []testgen.Observation
+	gotMessages := make(map[string][]testgen.Observation)
 	for i, out := range outputs {
 		if !out.Closed() {
-			t.Errorf("output %d was not closed", i)
+			t.Errorf("output %d (%s) was not closed", i, out.Path)
 		}
 		if _, after := out.Writes(); after > 0 {
-			t.Errorf("output %d recieved %d writes after close", i, after)
+			t.Errorf("output %d (%s) received %d writes after close", i, out.Path, after)
 		}
 
 		for obs, err := range testgen.ObservationsFromFile(out.Bytes(), testgen.ObservationFromText) {
 			if err != nil {
-				t.Errorf("output %d contained invalid message: %v", i, err)
+				t.Errorf("output %d (%s) contained invalid message: %v", i, out.Path, err)
 			}
-			gotMessages = append(gotMessages, obs)
+			gotMessages[out.Path] = append(gotMessages[out.Path], obs)
 		}
 	}
 
@@ -498,15 +506,26 @@ func runDaemonTest(t *testing.T, scenario Scenario) {
 		return
 	}
 
-	var wantMessages []testgen.Observation
-	for _, chunk := range scenario.Messages {
-		for _, m := range chunk.Messages {
-			wantMessages = append(wantMessages, m.Want)
+	groupFiles := make(map[groups.Group]string)
+	for _, m := range scenario.Mappings {
+		for _, g := range m.Groups {
+			groupFiles[g] = m.File
 		}
 	}
 
-	if diff := testgen.DiffObservations(wantMessages, gotMessages); diff != "" {
-		t.Errorf("incorrect observations (-want, +got):\n%s", diff)
+	wantMessages := make(map[string][]testgen.Observation)
+	for _, chunk := range scenario.Messages {
+		for _, m := range chunk.Messages {
+			file := groupFiles[m.Group]
+			wantMessages[file] = append(wantMessages[file], m.Want)
+		}
+	}
+
+	// Pipelines are independent, so order only matters within each file
+	for _, m := range scenario.Mappings {
+		if diff := testgen.DiffObservations(wantMessages[m.File], gotMessages[m.File]); diff != "" {
+			t.Errorf("incorrect observations in %s (-want, +got):\n%s", m.File, diff)
+		}
 	}
 }
 
@@ -527,6 +546,23 @@ func generateScenario(v *testgen.Values, opts ...testgen.GenerateOption) Scenari
 		groupSet[i] = groups.Group(n + 1)
 	}
 	opts = append(opts, testgen.WithGroups(groupSet...))
+
+	mappingCount := 1
+	if groupCount > 1 && v.Bool() {
+		mappingCount = 2 + v.IntN(groupCount-1)
+	}
+
+	mappings := make([]groups.Mapping, mappingCount)
+	for i, g := range groupSet {
+		// Every mapping needs at least one group, so assign those first
+		target := i
+		if i < mappingCount {
+			mappings[i].File = fmt.Sprintf("messages-%d.log", i)
+		} else {
+			target = v.IntN(mappingCount)
+		}
+		mappings[target].Groups = append(mappings[target].Groups, g)
+	}
 
 	messageCount := 1 + v.IntN(MaxMessagesPerTest)
 	messageSlices := int((duration + MessageSliceTime) / MessageSliceTime)
@@ -575,16 +611,16 @@ func generateScenario(v *testgen.Values, opts ...testgen.GenerateOption) Scenari
 		reloads[i] = t + v.Duration(duration-t)
 	}
 
-	openCalls := make([]OpenBehavior, reloadCount)
-	if reloadCount > 0 {
+	openCalls := make([]OpenBehavior, reloadCount*mappingCount)
+	if len(openCalls) > 0 {
 		var openDelayCount int
 		switch v.Pick(None, Sparse, Dense) {
 		case None:
 			openDelayCount = 0
 		case Sparse:
-			openDelayCount = v.IntN(min(3, reloadCount))
+			openDelayCount = v.IntN(min(3, len(openCalls)))
 		case Dense:
-			openDelayCount = 1 + v.IntN(min(10, reloadCount))
+			openDelayCount = 1 + v.IntN(min(10, len(openCalls)))
 		}
 
 		for i := range v.PickIndexN(openDelayCount, len(openCalls)) {
@@ -597,9 +633,9 @@ func generateScenario(v *testgen.Values, opts ...testgen.GenerateOption) Scenari
 		case None:
 			openErrorCount = 0
 		case Sparse:
-			openErrorCount = v.IntN(min(3, reloadCount))
+			openErrorCount = v.IntN(min(3, len(openCalls)))
 		case Dense:
-			openErrorCount = 1 + v.IntN(min(5, reloadCount))
+			openErrorCount = 1 + v.IntN(min(5, len(openCalls)))
 		}
 
 		for i := range v.PickIndexN(openErrorCount, len(openCalls)) {
@@ -653,7 +689,7 @@ func generateScenario(v *testgen.Values, opts ...testgen.GenerateOption) Scenari
 
 	return Scenario{
 		Duration:    duration,
-		Groups:      groupSet,
+		Mappings:    mappings,
 		Messages:    messageChunks,
 		ReloadAt:    reloads,
 		OpenCalls:   openCalls,
