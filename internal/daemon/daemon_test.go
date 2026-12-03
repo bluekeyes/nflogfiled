@@ -243,9 +243,11 @@ func TestDaemonOutputContinuesDuringRenameReload(t *testing.T) {
 			},
 		},
 		Pipeline: daemon.PipelineOptions{
-			Format: message.NewTextFormatter(
-				message.WithFields(daemon.DefaultFieldSet),
-			),
+			Format: func() logfile.Formatter {
+				return message.NewTextFormatter(
+					message.WithFields(daemon.DefaultFieldSet),
+				)
+			},
 			ChannelBufferSize: messageCount,
 			ConnectFunc:       mockLog.Connect,
 			OpenFunc: func(path string, mode os.FileMode) (io.WriteCloser, error) {
@@ -391,9 +393,11 @@ func runDaemonTest(t *testing.T, scenario Scenario) {
 		config := daemon.Config{
 			Mappings: scenario.Mappings,
 			Pipeline: daemon.PipelineOptions{
-				Format: message.NewTextFormatter(
-					message.WithFields(daemon.DefaultFieldSet),
-				),
+				Format: func() logfile.Formatter {
+					return message.NewTextFormatter(
+						message.WithFields(daemon.DefaultFieldSet),
+					)
+				},
 				// A dropped message always fails the test, so make sure the buffer can hold all of the messages
 				ChannelBufferSize: scenario.TotalMessages(),
 				ConnectFunc:       mockLog.Connect,

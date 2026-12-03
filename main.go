@@ -19,6 +19,7 @@ import (
 
 	"github.com/bluekeyes/nflogfiled/internal/cli"
 	"github.com/bluekeyes/nflogfiled/internal/daemon"
+	"github.com/bluekeyes/nflogfiled/internal/logfile"
 	"github.com/bluekeyes/nflogfiled/internal/message"
 	"github.com/bluekeyes/nflogfiled/internal/metrics"
 	"github.com/bluekeyes/nflogfiled/internal/version"
@@ -224,9 +225,13 @@ func pipelineOptionsFromFlags(ctx context.Context, opts Options) (daemon.Pipelin
 
 	switch opts.Format {
 	case "json":
-		p.Format = message.NewJSONFormatter(fmtOpts...)
+		p.Format = func() logfile.Formatter {
+			return message.NewJSONFormatter(fmtOpts...)
+		}
 	case "text", "":
-		p.Format = message.NewTextFormatter(fmtOpts...)
+		p.Format = func() logfile.Formatter {
+			return message.NewTextFormatter(fmtOpts...)
+		}
 	default:
 		return p, fmt.Errorf("unknown output format: %q", opts.Format)
 	}

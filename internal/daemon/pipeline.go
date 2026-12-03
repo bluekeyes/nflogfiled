@@ -70,7 +70,7 @@ type Pipeline struct {
 }
 
 type PipelineOptions struct {
-	Format      logfile.Formatter
+	Format      func() logfile.Formatter
 	DeviceNamer message.DeviceNamer
 	FileMode    fs.FileMode
 
@@ -103,7 +103,9 @@ type OpenFunc func(string, os.FileMode) (io.WriteCloser, error)
 
 func setDefaultOptionsIfMissing(opts *PipelineOptions) {
 	if opts.Format == nil {
-		opts.Format = message.NewTextFormatter(message.WithFields(DefaultFieldSet))
+		opts.Format = func() logfile.Formatter {
+			return message.NewTextFormatter(message.WithFields(DefaultFieldSet))
+		}
 	}
 	if opts.FileMode == 0 {
 		opts.FileMode = DefaultFileMode
@@ -163,7 +165,7 @@ func StartPipeline(mapping groups.Mapping, opts PipelineOptions) (*Pipeline, err
 	if err != nil {
 		return nil, err
 	}
-	p.w = logfile.NewWriter(dst, opts.Format)
+	p.w = logfile.NewWriter(dst, opts.Format())
 
 	for i, g := range mapping.Groups {
 		hook := NflogHook(ctx, g, msgs, opts)
