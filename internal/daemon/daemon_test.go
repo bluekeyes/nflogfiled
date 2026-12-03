@@ -567,7 +567,7 @@ func generateScenario(v *testgen.Values, opts ...testgen.GenerateOption) Scenari
 	messageCount := 1 + v.IntN(MaxMessagesPerTest)
 	messageSlices := int((duration + MessageSliceTime) / MessageSliceTime)
 	messageChunkCount := 1 + v.IntN(messageSlices)
-	messageChunks := make([]MessageChunk, messageChunkCount)
+	messageChunks := make([]MessageChunk, 0, messageChunkCount)
 
 	remainingSlices := messageSlices
 	for i := range messageChunkCount {
@@ -583,10 +583,18 @@ func generateScenario(v *testgen.Values, opts ...testgen.GenerateOption) Scenari
 			n = messageCount
 		}
 
-		messageChunks[i] = MessageChunk{
+		chunk := MessageChunk{
 			Messages: testgen.GenerateBatch(v, n, opts...),
 			Duration: time.Duration(slices) * MessageSliceTime,
 		}
+
+		// Sometimes send the messages in a burst. Wait for the chunk's duration
+		// first so that bursts happen throughout the test.
+		if n > 0 && v.BoolRatio(1, 4) {
+			messageChunks = append(messageChunks, MessageChunk{Duration: chunk.Duration})
+			chunk.Duration = 0
+		}
+		messageChunks = append(messageChunks, chunk)
 
 		remainingSlices -= slices
 		messageCount -= n
